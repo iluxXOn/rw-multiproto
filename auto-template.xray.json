@@ -1,15 +1,59 @@
 {
   "remnawave": {
     "injectHosts": [
-      { "selector": { "type": "tagRegex", "pattern": "^AUTO_VISION$" }, "selectFrom": "ALL", "tagPrefix": "auto-vision" },
-      { "selector": { "type": "tagRegex", "pattern": "^AUTO_XHTTP$" },  "selectFrom": "ALL", "tagPrefix": "auto-xhttp" },
-      { "selector": { "type": "tagRegex", "pattern": "^AUTO_HY2$" },    "selectFrom": "ALL", "tagPrefix": "auto-hy2" }
+      {
+        "selector": {
+          "type": "tagRegex",
+          "pattern": "^AUTO_VISION$"
+        },
+        "selectFrom": "ALL",
+        "tagPrefix": "auto-vision"
+      },
+      {
+        "selector": {
+          "type": "tagRegex",
+          "pattern": "^AUTO_REALITY$"
+        },
+        "selectFrom": "ALL",
+        "tagPrefix": "auto-reality"
+      },
+      {
+        "selector": {
+          "type": "tagRegex",
+          "pattern": "^AUTO_XHTTP$"
+        },
+        "selectFrom": "ALL",
+        "tagPrefix": "auto-xhttp"
+      },
+      {
+        "selector": {
+          "type": "tagRegex",
+          "pattern": "^AUTO_GRPC$"
+        },
+        "selectFrom": "ALL",
+        "tagPrefix": "auto-grpc"
+      },
+      {
+        "selector": {
+          "type": "tagRegex",
+          "pattern": "^AUTO_HY2$"
+        },
+        "selectFrom": "ALL",
+        "tagPrefix": "auto-hy2"
+      }
     ]
   },
-  "log": { "loglevel": "warning" },
+  "log": {
+    "loglevel": "warning"
+  },
   "policy": {
     "levels": {
-      "0": { "handshake": 8, "connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5 }
+      "0": {
+        "handshake": 8,
+        "connIdle": 1800,
+        "uplinkOnly": 2,
+        "downlinkOnly": 5
+      }
     }
   },
   "dns": {
@@ -18,7 +62,12 @@
     "servers": [
       {
         "address": "77.88.8.8",
-        "domains": ["geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"],
+        "domains": [
+          "geosite:category-ru",
+          "domain:ru",
+          "domain:su",
+          "domain:xn--p1ai"
+        ],
         "skipFallback": true
       },
       "https://1.1.1.1/dns-query",
@@ -31,24 +80,53 @@
       "port": 10808,
       "listen": "127.0.0.1",
       "protocol": "socks",
-      "settings": { "udp": true, "auth": "noauth" },
-      "sniffing": { "enabled": true, "routeOnly": true, "destOverride": ["http", "tls", "quic"] }
+      "settings": {
+        "udp": true,
+        "auth": "noauth"
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      }
     },
     {
       "tag": "http",
       "port": 10809,
       "listen": "127.0.0.1",
       "protocol": "http",
-      "settings": { "allowTransparent": false },
-      "sniffing": { "enabled": true, "routeOnly": true, "destOverride": ["http", "tls", "quic"] }
+      "settings": {
+        "allowTransparent": false
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      }
     }
   ],
   "outbounds": [
-    { "tag": "direct", "protocol": "freedom" },
-    { "tag": "block", "protocol": "blackhole" }
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    }
   ],
   "burstObservatory": {
-    "subjectSelector": ["auto-"],
+    "subjectSelector": [
+      "auto-"
+    ],
     "pingConfig": {
       "destination": "https://speed.cloudflare.com/__down?bytes=32768",
       "connectivity": "http://connectivitycheck.gstatic.com/generate_204",
@@ -64,35 +142,117 @@
     "balancers": [
       {
         "tag": "auto",
-        "selector": ["auto-"],
+        "selector": [
+          "auto-"
+        ],
         "fallbackTag": "auto-vision",
         "strategy": {
           "type": "leastLoad",
           "settings": {
             "expected": 1,
             "costs": [
-              { "regexp": true, "match": "^auto-vision$",      "value": 1 },
-              { "regexp": true, "match": "^auto-xhttp$",       "value": 1000 },
-              { "regexp": true, "match": "^auto-hy2$",         "value": 100000 },
-              { "regexp": true, "match": "^auto-vision-\\d+$", "value": 1000000 },
-              { "regexp": true, "match": "^auto-xhttp-\\d+$",  "value": 10000000 },
-              { "regexp": true, "match": "^auto-hy2-\\d+$",    "value": 100000000 }
+              {
+                "regexp": true,
+                "match": "^auto-vision$",
+                "value": 1
+              },
+              {
+                "regexp": true,
+                "match": "^auto-reality$",
+                "value": 10
+              },
+              {
+                "regexp": true,
+                "match": "^auto-xhttp$",
+                "value": 100
+              },
+              {
+                "regexp": true,
+                "match": "^auto-grpc$",
+                "value": 1000
+              },
+              {
+                "regexp": true,
+                "match": "^auto-hy2$",
+                "value": 10000
+              },
+              {
+                "regexp": true,
+                "match": "^auto-vision-\\d+$",
+                "value": 100000
+              },
+              {
+                "regexp": true,
+                "match": "^auto-reality-\\d+$",
+                "value": 1000000
+              },
+              {
+                "regexp": true,
+                "match": "^auto-xhttp-\\d+$",
+                "value": 10000000
+              },
+              {
+                "regexp": true,
+                "match": "^auto-grpc-\\d+$",
+                "value": 100000000
+              },
+              {
+                "regexp": true,
+                "match": "^auto-hy2-\\d+$",
+                "value": 500000000
+              }
             ]
           }
         }
       }
     ],
     "rules": [
-      { "ip": ["77.88.8.8"], "port": "53", "outboundTag": "direct" },
-      { "inboundTag": ["dns-module"], "balancerTag": "auto" },
-      { "domain": ["geosite:category-ads-all"], "outboundTag": "block" },
-      { "protocol": ["bittorrent"], "outboundTag": "direct" },
       {
-        "domain": ["geosite:private", "geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"],
+        "ip": [
+          "77.88.8.8"
+        ],
+        "port": "53",
         "outboundTag": "direct"
       },
-      { "ip": ["geoip:private", "geoip:ru"], "outboundTag": "direct" },
-      { "network": "tcp,udp", "balancerTag": "auto" }
+      {
+        "inboundTag": [
+          "dns-module"
+        ],
+        "balancerTag": "auto"
+      },
+      {
+        "domain": [
+          "geosite:category-ads-all"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "protocol": [
+          "bittorrent"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "geosite:private",
+          "geosite:category-ru",
+          "domain:ru",
+          "domain:su",
+          "domain:xn--p1ai"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "geoip:private",
+          "geoip:ru"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "network": "tcp,udp",
+        "balancerTag": "auto"
+      }
     ]
   }
 }
