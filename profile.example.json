@@ -1,0 +1,215 @@
+{
+  "log": {
+    "loglevel": "none"
+  },
+  "dns": {
+    "servers": [
+      "https+local://1.1.1.1/dns-query",
+      "https+local://8.8.8.8/dns-query"
+    ],
+    "queryStrategy": "UseIPv4"
+  },
+  "inbounds": [
+    {
+      "tag": "node1-VLESS-REALITY-VISION",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": "none",
+        "flow": "xtls-rprx-vision"
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "target": "/dev/shm/nginx.sock",
+          "xver": 1,
+          "serverNames": [
+            "node1.example.com"
+          ],
+          "privateKey": "<x25519 PrivateKey — генерирует скрипт>",
+          "shortIds": [
+            "<hex>",
+            "<hex>"
+          ]
+        }
+      }
+    },
+    {
+      "tag": "node1-VLESS-XHTTP-REALITY",
+      "port": 8443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": "<mlkem768x25519plus.native.600s.… — xray vlessenc>",
+        "flow": "xtls-rprx-vision"
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "xhttpSettings": {
+          "mode": "auto",
+          "path": "/<случайный путь>"
+        },
+        "realitySettings": {
+          "show": false,
+          "target": "/dev/shm/nginx.sock",
+          "xver": 1,
+          "serverNames": [
+            "node1.example.com"
+          ],
+          "privateKey": "<x25519 PrivateKey — генерирует скрипт>",
+          "shortIds": [
+            "<hex>"
+          ]
+        }
+      }
+    },
+    {
+      "tag": "node1-HYSTERIA2",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "clients": []
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "hysteriaSettings": {
+          "version": 2,
+          "masquerade": {
+            "type": "file",
+            "dir": "/var/www/html"
+          }
+        },
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr"
+          }
+        },
+        "tlsSettings": {
+          "alpn": [
+            "h3"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "/etc/letsencrypt/live/example.com/fullchain.pem",
+              "keyFile": "/etc/letsencrypt/live/example.com/privkey.pem"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "node1-VLESS-XHTTP-CDN",
+      "port": 30000,
+      "listen": "127.0.0.1",
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": "<mlkem768x25519plus.native.600s.… — xray vlessenc>",
+        "flow": "xtls-rprx-vision"
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "xhttpSettings": {
+          "mode": "packet-up",
+          "path": "/<случайный путь>"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "DIRECT",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      }
+    },
+    {
+      "tag": "BLOCK",
+      "protocol": "blackhole"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "ip": [
+          "geoip:private"
+        ],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "domain": [
+          "geosite:private"
+        ],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "protocol": [
+          "bittorrent"
+        ],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "ip": [
+          "geoip:ru"
+        ],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "domain": [
+          "domain:ru",
+          "domain:su",
+          "domain:xn--p1ai"
+        ],
+        "outboundTag": "BLOCK"
+      }
+    ]
+  }
+}
