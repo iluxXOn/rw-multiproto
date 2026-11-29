@@ -53,6 +53,7 @@ CDN_MODE="packet-up"          # packet-up (совместим с любым CDN)
 ENABLE_HY2=1
 HY2_OBFS="none"               # none | salamander
 BLOCK_RU=1
+ALLOW_DOMAINS=()              # исключения из блока РФ (страница подписки, проверка IP и т.п.)
 ENABLE_PORT80=1
 FINGERPRINT="firefox"         # только для подсказки по хостам
 NODE_NAME=""
@@ -86,6 +87,8 @@ rw-multiproto.sh v$SCRIPT_VERSION — мультипротокольная но�
   --no-hy2               не создавать Hysteria2
   --hy2-obfs MODE        none (по умолчанию, выглядит как HTTP/3) | salamander
   --no-block-ru          не блокировать на ноде российские IP/домены
+  --allow-domain DOMAIN  пускать DOMAIN (и поддомены) через ноду несмотря на блок РФ;
+                         можно указать несколько раз (например, страница подписки)
   --no-port80            не поднимать редирект 80 -> 443 в nginx
   --fp NAME              fingerprint для подсказки по хостам (по умолчанию $FINGERPRINT)
   --name NAME            префикс тегов инбаундов (по умолчанию — первая метка домена)
@@ -106,6 +109,7 @@ while [[ $# -gt 0 ]]; do
     --no-hy2)         ENABLE_HY2=0; shift ;;
     --hy2-obfs)       HY2_OBFS="${2:?}"; shift 2 ;;
     --no-block-ru)    BLOCK_RU=0; shift ;;
+    --allow-domain)   ALLOW_DOMAINS+=("${2:?}"); shift 2 ;;
     --no-port80)      ENABLE_PORT80=0; shift ;;
     --fp)             FINGERPRINT="${2:?}"; shift 2 ;;
     --name)           NODE_NAME="${2:?}"; shift 2 ;;
@@ -124,6 +128,10 @@ done
 (( XHTTP_PORT != 443 && XHTTP_PORT != 80 && XHTTP_PORT != 2222 )) || die "--xhttp-port не может быть 80/443/2222"
 [[ "$CDN_MODE" == "packet-up" || "$CDN_MODE" == "stream-up" ]] || die "--cdn-mode: packet-up или stream-up"
 [[ "$HY2_OBFS" == "none" || "$HY2_OBFS" == "salamander" ]] || die "--hy2-obfs: none или salamander"
+for d in "${ALLOW_DOMAINS[@]}"; do
+  [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+    || die "--allow-domain: неверный домен '$d'"
+done
 if [[ -n "$CDN_DOMAIN" ]]; then
   [[ "$CDN_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
     || die "--cdn-domain: неверный домен"
@@ -463,8 +471,14 @@ EOF
 )")
   fi
 
-  local rules
-  rules='{ "ip": ["geoip:private"], "outboundTag": "BLOCK" },
+  local rules="" d allow=""
+  # Исключения идут первыми: правило по домену срабатывает раньше блоков по geoip
+  for d in "${ALLOW_DOMAINS[@]}"; do
+    allow+="${allow:+, }\"domain:$d\""
+  done
+  [[ -n "$allow" ]] && rules="{ \"domain\": [$allow], \"outboundTag\": \"DIRECT\" },
+      "
+  rules+='{ "ip": ["geoip:private"], "outboundTag": "BLOCK" },
       { "domain": ["geosite:private"], "outboundTag": "BLOCK" },
       { "protocol": ["bittorrent"], "outboundTag": "BLOCK" }'
   if (( BLOCK_RU )); then
