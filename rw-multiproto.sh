@@ -54,6 +54,9 @@ ENABLE_HY2=1
 HY2_OBFS="none"               # none | salamander
 BLOCK_RU=1
 ALLOW_DOMAINS=()              # исключения из блока РФ (страница подписки, проверка IP и т.п.)
+BLOCK_TORRENT=1               # трекеры, DHT-бутстрап и стандартные порты торрент-клиентов
+TORRENT_PORTS="6881-6889,6969,51413"
+HAS_TRACKER_GEOSITE=1         # уточняется проверкой geosite.dat ноды
 ENABLE_PORT80=1
 FINGERPRINT="firefox"         # только для подсказки по хостам
 NODE_NAME=""
@@ -89,6 +92,8 @@ rw-multiproto.sh v$SCRIPT_VERSION — мультипротокольная но�
   --no-block-ru          не блокировать на ноде российские IP/домены
   --allow-domain DOMAIN  пускать DOMAIN (и поддомены) через ноду несмотря на блок РФ;
                          можно указать несколько раз (например, страница подписки)
+  --no-torrent-block     не добавлять правила против трекеров/DHT/портов торрентов
+                         (базовое правило по протоколу bittorrent остаётся)
   --no-port80            не поднимать редирект 80 -> 443 в nginx
   --fp NAME              fingerprint для подсказки по хостам (по умолчанию $FINGERPRINT)
   --name NAME            префикс тегов инбаундов (по умолчанию — первая метка домена)
@@ -110,6 +115,7 @@ while [[ $# -gt 0 ]]; do
     --hy2-obfs)       HY2_OBFS="${2:?}"; shift 2 ;;
     --no-block-ru)    BLOCK_RU=0; shift ;;
     --allow-domain)   ALLOW_DOMAINS+=("${2:?}"); shift 2 ;;
+    --no-torrent-block) BLOCK_TORRENT=0; shift ;;
     --no-port80)      ENABLE_PORT80=0; shift ;;
     --fp)             FINGERPRINT="${2:?}"; shift 2 ;;
     --name)           NODE_NAME="${2:?}"; shift 2 ;;
@@ -480,7 +486,14 @@ EOF
       "
   rules+='{ "ip": ["geoip:private"], "outboundTag": "BLOCK" },
       { "domain": ["geosite:private"], "outboundTag": "BLOCK" },
-      { "protocol": ["bittorrent"], "outboundTag": "BLOCK" }'
+      { "ruleTag": "MP_TORRENT_PROTO", "protocol": ["bittorrent"], "outboundTag": "BLOCK" }'
+  if (( BLOCK_TORRENT )); then
+    local trackers='"domain:router.bittorrent.com", "domain:router.utorrent.com", "domain:dht.transmissionbt.com", "domain:dht.libtorrent.org", "domain:dht.aelitis.com", "domain:router.bitcomet.com"'
+    (( HAS_TRACKER_GEOSITE )) && trackers="\"geosite:category-public-tracker\", $trackers"
+    rules+=",
+      { \"ruleTag\": \"MP_TORRENT_TRACKERS\", \"domain\": [$trackers], \"outboundTag\": \"BLOCK\" },
+      { \"ruleTag\": \"MP_TORRENT_PORTS\", \"port\": \"$TORRENT_PORTS\", \"outboundTag\": \"BLOCK\" }"
+  fi
   if (( BLOCK_RU )); then
     rules+=',
       { "ip": ["geoip:ru"], "outboundTag": "BLOCK" },
@@ -523,6 +536,21 @@ EOF
   rm -f "$PROFILE_FILE.tmp"
   chmod 600 "$PROFILE_FILE"
   ok "Профиль собран: $PROFILE_FILE"
+}
+
+# Есть ли в geosite.dat ноды категория публичных трекеров (иначе xray не запустится)
+probe_tracker_geosite() {
+  (( BLOCK_TORRENT )) || return 0
+  local cfg='{"outbounds":[{"tag":"b","protocol":"blackhole"}],"routing":{"rules":[{"domain":["geosite:category-public-tracker"],"outboundTag":"b"}]}}'
+  if ! $XRAY_CMD version </dev/null >/dev/null 2>&1; then
+    return 0   # проверить нечем — оставляем, финальный xray -test всё равно покажет
+  fi
+  if printf '%s' "$cfg" | $XRAY_CMD run -test -c stdin: >/dev/null 2>&1; then
+    HAS_TRACKER_GEOSITE=1
+  else
+    HAS_TRACKER_GEOSITE=0
+    warn "В geosite.dat ноды нет category-public-tracker — блокирую трекеры только по явному списку DHT-серверов"
+  fi
 }
 
 validate_profile() {
@@ -754,6 +782,12 @@ print_hosts() {
       fi
       [[ "$CDN_MODE" == "stream-up" ]] && echo "   stream-up: в CDN должна быть включена поддержка gRPC/HTTP2 к origin."
     fi
+    if (( BLOCK_TORRENT )); then
+      echo
+      echo "Torrent Blocker (бан IP пользователя на ноде): Ноды → Плагины → torrentBlocker:"
+      echo '   "torrentBlocker": { "enabled": true, "blockDuration": 900, "ignoreLists": { "ip": [], "userId": [] },'
+      echo '                       "includeRuleTags": ["MP_TORRENT_TRACKERS", "MP_TORRENT_PORTS"] }'
+    fi
     echo
     echo "Ключи и пути: $SECRETS_FILE (повторный запуск их сохранит; --regen — сгенерирует заново)."
     echo "============================================================"
@@ -819,6 +853,7 @@ EOF
   confirm "Продолжить?" || die "Отменено."
 
   load_or_gen_secrets
+  probe_tracker_geosite
   render_profile
 
   if (( RENDER_ONLY )); then

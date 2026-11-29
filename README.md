@@ -198,3 +198,31 @@ JSON → Default**) этим файлом: в нём те же правила, D
   в `routing.rules` профиля: `{ "domain": ["domain:sub.example.ru"], "outboundTag": "DIRECT" }`);
 - **в клиентских шаблонах**: перед правилами РФ добавить
   `{ "domain": ["domain:sub.example.ru"], "outboundTag": "proxy" }` (в AUTO — `"balancerTag": "auto"`).
+
+## Блокировка торрентов
+
+Скрипт добавляет в профиль ноды правила с метками (`ruleTag`):
+
+| Метка | Что ловит |
+|---|---|
+| `MP_TORRENT_PROTO` | протокол BitTorrent (сниффер Xray: TCP-рукопожатие и uTP) |
+| `MP_TORRENT_TRACKERS` | публичные трекеры (`geosite:category-public-tracker`, если есть в geosite ноды) и DHT-бутстрап-серверы |
+| `MP_TORRENT_PORTS` | стандартные порты торрент-клиентов: 6881–6889, 6969, 51413 |
+
+Правила только **блокируют** соединения. Чтобы ещё и **банить IP** нарушителя, включи встроенный
+плагин Remnawave node **Torrent Blocker** (Ноды → Плагины):
+
+```json
+"torrentBlocker": {
+  "enabled": true,
+  "blockDuration": 900,
+  "ignoreLists": { "ip": [], "userId": [] },
+  "includeRuleTags": ["MP_TORRENT_TRACKERS", "MP_TORRENT_PORTS"]
+}
+```
+
+Плагин сам добавляет правило по протоколу `bittorrent` и банит IP через nftables на `blockDuration`
+секунд. `includeRuleTags` распространяет бан на наши правила. Ограничения: зашифрованные (MSE)
+соединения и DHT по UDP сниффер не видит, поэтому блокировка не стопроцентная. На мобильных IP с CGNAT
+бан может задеть соседей, поэтому не ставь длительность больше 15–60 минут.
+Отключить доп. правила: `--no-torrent-block`.
