@@ -169,10 +169,8 @@
       },
       {
         "domain": [
-          "full:www.gstatic.com",
           "full:connectivitycheck.gstatic.com",
           "full:clients3.google.com",
-          "full:www.google.com",
           "full:cp.cloudflare.com",
           "full:captive.apple.com"
         ],

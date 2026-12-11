@@ -92,9 +92,11 @@ PUSH_DOMAINS=(
 )
 # Адреса, по которым клиенты (Happ, v2rayNG, Hiddify, Streisand…) меряют пинг «через прокси».
 # Ответ — пустой 204, трафика почти нет; без этого правила пинг хоста не отображается.
+# www.google.com сюда не входит: поиск Google должен идти с телефона напрямую.
+# www.gstatic.com — только на ноде (клиенты, что пингуют сразу через выход); шаблон WL шлёт его напрямую.
 PING_DOMAINS=(
-  full:www.gstatic.com full:connectivitycheck.gstatic.com full:clients3.google.com
-  full:www.google.com full:cp.cloudflare.com full:captive.apple.com
+  full:connectivitycheck.gstatic.com full:clients3.google.com full:cp.cloudflare.com
+  full:captive.apple.com full:www.gstatic.com
 )
 # Прочие сервисы Meta: у них общие IP с WhatsApp, поэтому режем их по домену раньше правила по IP
 META_OTHER_DOMAINS=(
