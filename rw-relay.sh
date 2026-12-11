@@ -419,13 +419,37 @@ check_donor() {
 
 SUB_JSON=""
 EXITS="[]"
+# Стабильный HWID этого сервера: панель с лимитом устройств без заголовка x-hwid
+# отдаёт пустую подписку-заглушку («приложение не поддерживает HWID»).
+relay_hwid() {
+  local src
+  src="$(cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo rw-relay)"
+  printf 'rw-relay:%s' "$src" | sha256sum | cut -c1-32
+}
+
 fetch_exits() {
-  local url="$SUB_URL" body
+  local url="$SUB_URL" body hdr code rc=0
   if [[ "$url" =~ ^https?:// && ! "$url" =~ /json/?$ ]]; then
     url="${url%/}/json"
   fi
   info "Читаю подписку служебного пользователя…"
-  body="$(curl -fsSL --max-time 25 "$url" 2>/dev/null)" || die "Подписка не скачалась ($url). Проверьте ссылку и доступность страницы подписки с этого сервера."
+  hdr="$(mktemp)"
+  code="$(curl -sSL --max-time 25 -D "$hdr" -o "$hdr.body" -w '%{http_code}' \
+      -A "rw-relay" -H "x-hwid: $(relay_hwid)" -H "x-device-os: Linux" \
+      -H "x-ver-os: $(uname -r 2>/dev/null | cut -c1-32)" -H "x-device-model: rw-relay" \
+      "$url" 2>/dev/null)" || rc=$?
+  body="$(cat "$hdr.body" 2>/dev/null || true)"
+  local h; h="$(tr -d '\r' <"$hdr" | tr 'A-Z' 'a-z')"
+  rm -f "$hdr" "$hdr.body"
+  if (( rc != 0 )) || [[ "$url" =~ ^https?:// && "$code" != 2* ]]; then
+    die "Подписка не скачалась ($url, HTTP ${code:-нет ответа}). Проверьте ссылку и доступность страницы подписки с этого сервера."
+  fi
+  if grep -q '^x-hwid-max-devices-reached: *true' <<<"$h"; then
+    die "Панель не выдала подписку: у пользователя достигнут лимит устройств (HWID). Откройте пользователя relay-ru в панели и поставьте «Лимит устройств» = 0 или удалите лишние устройства, затем запустите скрипт ещё раз."
+  fi
+  if grep -q '^x-hwid-not-supported: *true' <<<"$h"; then
+    die "Панель не приняла HWID-заголовок этого сервера. Поставьте пользователю relay-ru «Лимит устройств» = 0 и запустите скрипт ещё раз."
+  fi
   if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$body"; then
     die "Подписка вернула не Xray JSON (начало ответа: $(head -c 160 <<<"$body" | tr '\n' ' '))"
   fi
@@ -437,7 +461,14 @@ fetch_exits() {
       | unique_by(.tag)' <<<"$SUB_JSON")"
   local n all re skipped
   all="$EXITS"
-  (( $(jq 'length' <<<"$all") > 0 )) || die "В подписке нет хоста авторежима (выходов с тегом auto-…). У служебного пользователя должен быть хост с шаблоном AUTO и сквады с хостами AUTO_*."
+  if (( $(jq 'length' <<<"$all") == 0 )); then
+    if (( $(jq 'length' <<<"$SUB_JSON") == 0 )); then
+      die "Подписка пустая: у пользователя нет ни одного хоста. Проверьте, что он активен и состоит во внутренних сквадах с инбаундами хостов авторежима."
+    fi
+    warn "Подписка вернула конфиги без выходов auto-…:"
+    jq -r '.[] | "    • \(.remarks // "?")  →  \([.outbounds[]?.tag // empty] | join(", "))"' <<<"$SUB_JSON" >&2
+    die "Нет хоста авторежима. Пользователю relay-ru нужны те же внутренние сквады, что и у вас (где виден хост авторежима и хосты AUTO_XHTTP / AUTO_HY2). Если у хоста авторежима ограничены сквады («Только для»), добавьте туда сквад relay-ru."
+  fi
   # Оставляем только типы из --order (иначе лишние получили бы высший приоритет)
   re="^auto-($(tr ' ' '|' <<<"$ORDER"))(-[0-9]+)?\$"
   EXITS="$(jq -c --arg re "$re" '[ .[] | select(.tag | test($re)) ]' <<<"$all")"
