@@ -90,6 +90,12 @@ PUSH_DOMAINS=(
   domain:firebaseinstallations.googleapis.com
   domain:push.apple.com
 )
+# Адреса, по которым клиенты (Happ, v2rayNG, Hiddify, Streisand…) меряют пинг «через прокси».
+# Ответ — пустой 204, трафика почти нет; без этого правила пинг хоста не отображается.
+PING_DOMAINS=(
+  full:www.gstatic.com full:connectivitycheck.gstatic.com full:clients3.google.com
+  full:www.google.com full:cp.cloudflare.com full:captive.apple.com
+)
 # Прочие сервисы Meta: у них общие IP с WhatsApp, поэтому режем их по домену раньше правила по IP
 META_OTHER_DOMAINS=(
   domain:instagram.com domain:cdninstagram.com domain:facebook.com domain:facebook.net domain:fb.com
@@ -519,10 +525,19 @@ build_costs() {
   [[ -n "$FALLBACK" ]] || FALLBACK="$(jq -r '.[0].tag' <<<"$EXITS")"
 }
 
+# Хост страницы подписки из ссылки (https://sub.example.com/xxx → sub.example.com)
+sub_host_of() {
+  [[ "$1" =~ ^https?://([^/:?#]+) ]] && printf '%s' "${BASH_REMATCH[1],,}"
+  return 0
+}
+
 render_profile() {
   build_costs
-  local allow=() d
+  local allow=() d sub_host
   for d in "${ALLOW_DOMAINS[@]}"; do allow+=("domain:$d"); done
+  # Страница подписки: чтобы открывалась и обновлялась при белых списках
+  sub_host="$(sub_host_of "$SUB_URL")"
+  [[ -n "$sub_host" && ! "$sub_host" =~ ^[0-9.]+$ ]] && allow+=("full:$sub_host")
 
   jq -n \
     --arg tag "$TAG" --arg donor "$DONOR" --arg transport "$TRANSPORT" \
@@ -530,6 +545,7 @@ render_profile() {
     --arg path "$RELAY_PATH" --arg dec "$RELAY_DECRYPTION" \
     --argjson exits "$EXITS" --argjson costs "$COSTS" --arg fallback "$FALLBACK" \
     --argjson allow "$(json_array "${allow[@]}")" \
+    --argjson ping "$(json_array "${PING_DOMAINS[@]}")" \
     --argjson msg "$(json_array "${MSG_DOMAINS[@]}" "${GEO_DOMAINS[@]}" "${PUSH_DOMAINS[@]}")" \
     --argjson metaother "$(json_array "${META_OTHER_DOMAINS[@]}")" \
     --argjson ips "$(json_array "${TG_CIDRS[@]}" "${META_CIDRS[@]}" "${GEO_IPS[@]}")" \
@@ -580,7 +596,8 @@ render_profile() {
           [ { ip: ["geoip:private"], outboundTag: "BLOCK" },
             { protocol: ["bittorrent"], outboundTag: "BLOCK" } ]
           + (if ($allow | length) > 0 then [ { ruleTag: "WL_ALLOW", domain: $allow, balancerTag: "auto" } ] else [] end)
-          + [ { ruleTag: "WL_MESSENGERS", domain: $msg, balancerTag: "auto" },
+          + [ { ruleTag: "WL_PING", domain: $ping, balancerTag: "auto" },
+              { ruleTag: "WL_MESSENGERS", domain: $msg, balancerTag: "auto" },
               { ruleTag: "WL_META_OTHER", domain: $metaother, outboundTag: "BLOCK" },
               { ruleTag: "WL_MESSENGER_IPS", ip: $ips, balancerTag: "auto" },
               { ruleTag: "WL_DNS", ip: $dnsips, port: "53,443,853", balancerTag: "auto" },
@@ -852,7 +869,7 @@ main() {
 
 Ретранслятор:
   • Вход: VLESS REALITY ($TRANSPORT), $PUBLIC_IP:443, маскировка под $DONOR
-  • Пропускаются: WhatsApp, Telegram, Signal, Threema, пуш-уведомления, DNS${ALLOW_DOMAINS[*]:+, ${ALLOW_DOMAINS[*]}}
+  • Пропускаются: WhatsApp, Telegram, Signal, Threema, пуш-уведомления, DNS, проверка пинга, страница подписки${ALLOW_DOMAINS[*]:+, ${ALLOW_DOMAINS[*]}}
   • Выход: авторежим из $(jq 'length' <<<"$EXITS") хостов, приоритет: $ORDER
 EOF
 
