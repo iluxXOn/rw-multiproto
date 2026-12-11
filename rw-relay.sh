@@ -65,7 +65,7 @@ SKIP_SNI_CHECK=0
 
 DEF_NODE_PORT=2222
 DEF_TRANSPORT="xhttp"
-DEF_ORDER="xhttp reality vision grpc hy2"
+DEF_ORDER="xhttp hy2"
 DEF_NAME="RU"
 
 # ---------- что пропускаем ----------
@@ -141,7 +141,8 @@ rw-relay.sh v$SCRIPT_VERSION — российская нода-ретрансл�
   --secret-key KEY       SECRET_KEY ноды из панели (иначе скрипт спросит)
   --node-port N          порт ноды для панели (по умолчанию $DEF_NODE_PORT)
   --transport T          xhttp (по умолчанию) | vision — транспорт от телефона до этой ноды
-  --order "LIST"         приоритет выходов (по умолчанию "$DEF_ORDER")
+  --order "LIST"         какие выходы и в каком порядке (по умолчанию "$DEF_ORDER";
+                         можно: xhttp reality vision grpc hy2)
   --allow-domain DOMAIN  пропускать ещё и этот домен (можно несколько раз)
   --name NAME            префикс тега инбаунда (по умолчанию $DEF_NAME)
   --public-ip IP         внешний IP этого сервера (если определился неверно)
@@ -434,10 +435,18 @@ fetch_exits() {
         | select((.tag // "") | startswith("auto-"))
         | select(.protocol as $p | ["vless","vmess","trojan","shadowsocks","hysteria"] | index($p)) ]
       | unique_by(.tag)' <<<"$SUB_JSON")"
-  local n
+  local n all re skipped
+  all="$EXITS"
+  (( $(jq 'length' <<<"$all") > 0 )) || die "В подписке нет хоста авторежима (выходов с тегом auto-…). У служебного пользователя должен быть хост с шаблоном AUTO и сквады с хостами AUTO_*."
+  # Оставляем только типы из --order (иначе лишние получили бы высший приоритет)
+  re="^auto-($(tr ' ' '|' <<<"$ORDER"))(-[0-9]+)?\$"
+  EXITS="$(jq -c --arg re "$re" '[ .[] | select(.tag | test($re)) ]' <<<"$all")"
+  skipped="$(jq -r --arg re "$re" '[ .[] | select(.tag | test($re) | not) | .tag ] | join(", ")' <<<"$all")"
   n="$(jq 'length' <<<"$EXITS")"
-  (( n > 0 )) || die "В подписке нет хоста авторежима (выходов с тегом auto-…). У служебного пользователя должен быть хост с шаблоном AUTO и сквады с хостами AUTO_*."
-  ok "Выходы из авторежима ($n): $(jq -r 'map(.tag) | join(", ")' <<<"$EXITS")"
+  (( n > 0 )) || die "В авторежиме нет хостов нужных типов ($ORDER). Есть: $(jq -r 'map(.tag) | join(", ")' <<<"$all"). Добавьте хостам теги AUTO_XHTTP / AUTO_HY2 или измените --order."
+  ok "Выходы ($n): $(jq -r 'map(.tag) | join(", ")' <<<"$EXITS")"
+  [[ -n "$skipped" ]] && info "Не используются на этой ноде (нет в --order): $skipped"
+  return 0
 }
 
 GEO_DOMAINS=()
