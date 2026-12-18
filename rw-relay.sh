@@ -8,12 +8,13 @@
 #
 #  Схема:
 #    телефон ──VLESS REALITY (SNI разрешённого сайта)──► эта нода :443
-#      └─ пропускает только WhatsApp, Telegram, Signal, Threema, пуши и DNS
+#      ├─ --mode msg (по умолчанию): только WhatsApp, Telegram, Signal, Threema,
+#      │    пуши и DNS; остальное блокируется прямо здесь
+#      └─ --mode full: всё зарубежное; YouTube — напрямую с этой ноды (из РФ
+#           без рекламы), российское — напрямую; торренты блокируются
 #         └─ «авторежим» на ноде: хосты из вашего авторежима (подписка
 #            служебного пользователя) + проверка живости + переключение
 #               └─► зарубежные ноды ──► интернет
-#
-#  Всё остальное блокируется прямо на этой ноде и за границу не уходит.
 #
 #  Порядок:
 #    1) в панели — служебный пользователь (например relay-ru) с хостом
@@ -27,7 +28,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 
 NODE_DIR="${NODE_DIR:-/opt/remnanode}"
 STATE_DIR="$NODE_DIR/relay"
@@ -54,6 +55,11 @@ TRANSPORT=""                  # xhttp | vision
 ORDER=""                      # приоритет выходов на этой ноде
 NAME=""
 ALLOW_DOMAINS=()
+RELAY_MODE=""                 # msg | full
+YOUTUBE=""                    # direct | auto (только для full)
+OBFS=""                       # on | off — маскировка XHTTP
+PIN=""                        # on | off — адреса зарубежных нод заранее как IP
+SSH_FROM=()                   # SSH только с этих IP
 PUBLIC_IP=""
 REGISTRY_MIRROR=""
 FINGERPRINT="firefox"
@@ -66,7 +72,12 @@ SKIP_SNI_CHECK=0
 DEF_NODE_PORT=2222
 DEF_TRANSPORT="xhttp"
 DEF_ORDER="xhttp hy2"
+DEF_ORDER_FULL="xhttp"        # без UDP за границу: заметнее и чаще режется
 DEF_NAME="RU"
+DEF_RELAY_MODE="msg"
+DEF_YOUTUBE="direct"
+DEF_OBFS="on"
+DEF_PIN="on"
 
 # ---------- что пропускаем ----------
 # Домены мессенджеров (по SNI/HTTP Host; нода определяет их сниффингом)
@@ -125,6 +136,40 @@ MSG_PORTS="5222,5223,5228-5230"
 GEO_DOMAIN_CANDIDATES=(geosite:telegram geosite:whatsapp geosite:signal)
 GEO_IP_CANDIDATES=(geoip:telegram geoip:facebook)
 
+# --- режим full ---
+# YouTube: с российского IP реклама не показывается
+YT_DOMAINS=(
+  domain:youtube.com domain:youtu.be domain:googlevideo.com domain:ytimg.com domain:yt.be
+  domain:youtube-nocookie.com domain:youtubekids.com domain:youtube.googleapis.com
+  full:youtubei.googleapis.com full:yt3.ggpht.com full:yt4.ggpht.com
+)
+# Российское — напрямую с этой ноды (телефон и так шлёт его мимо VPN; это на случай клиентов без шаблона)
+RU_DOMAINS=(domain:ru domain:su domain:xn--p1ai)
+TORRENT_TRACKERS=(
+  domain:router.bittorrent.com domain:router.utorrent.com domain:dht.transmissionbt.com
+  domain:dht.libtorrent.org domain:dht.aelitis.com domain:router.bitcomet.com
+)
+FULL_GEO_DOMAIN_CANDIDATES=(geosite:youtube geosite:category-ru geosite:category-public-tracker)
+FULL_GEO_IP_CANDIDATES=(geoip:ru)
+
+# Маскировка XHTTP: набивка запросов под обычные токены, заголовки как у API.
+# Ключ и заголовок выбираются случайно для каждой ноды.
+PAD_KEYS=(q t v s ref sid ctx)
+PAD_HEADERS=(X-Rewrite-URL X-Original-URL X-Forwarded-Uri X-Request-Uri)
+PATH_WORDS=(feed events sync live updates stream notify)
+# Ограничение для тех, кто стучится без ключа (сканеры): после 512 КБ — 32 КБ/с
+FALLBACK_LIMIT='{"afterBytes":524288,"bytesPerSec":32768,"burstBytesPerSec":131072}'
+# DNS ноды для прямых соединений: зашифрованный (DoH). Хостер видит только один
+# запрос — адрес самого резолвера Яндекса; системный DNS — запасной, если DoH недоступен.
+NODE_DNS='{
+  "servers": [
+    "https+local://common.dot.dns.yandex.net/dns-query",
+    "https+local://1.1.1.1/dns-query",
+    "localhost"
+  ],
+  "queryStrategy": "UseIPv4"
+}'
+
 # ---------- вывод ----------
 if [[ -t 1 ]]; then
   C_R=$'\e[31m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_B=$'\e[36m'; C_0=$'\e[0m'
@@ -139,7 +184,7 @@ trap 'die "Ошибка в строке $LINENO: $BASH_COMMAND"' ERR
 
 usage() {
   cat <<EOF
-rw-relay.sh v$SCRIPT_VERSION — российская нода-ретранслятор «только мессенджеры»
+rw-relay.sh v$SCRIPT_VERSION — российская нода-ретранслятор для белых списков (msg | full)
 
 Использование: sudo bash rw-relay.sh [опции]
 
@@ -152,6 +197,13 @@ rw-relay.sh v$SCRIPT_VERSION — российская нода-ретрансл�
   --order "LIST"         какие выходы и в каком порядке (по умолчанию "$DEF_ORDER";
                          можно: xhttp reality vision grpc hy2)
   --allow-domain DOMAIN  пропускать ещё и этот домен (можно несколько раз)
+  --mode msg|full        msg — только мессенджеры (по умолчанию); full — всё зарубежное
+  --youtube direct|auto  (full) YouTube напрямую с этой ноды — без рекламы (по умолчанию),
+                         или через авторежим, если с этой ноды YouTube медленный
+  --obfs on|off          маскировка XHTTP (по умолчанию on; приложения с Xray 26.1.31+)
+  --pin on|off           адреса зарубежных нод заранее как IP (по умолчанию on)
+  --ssh-from IP          SSH только с этого IP, например сервера панели (можно несколько раз);
+                         --ssh-from any — снова открыть SSH для всех
   --name NAME            префикс тега инбаунда (по умолчанию $DEF_NAME)
   --public-ip IP         внешний IP этого сервера (если определился неверно)
   --registry-mirror URL  зеркало Docker Hub (если образ не скачивается)
@@ -177,6 +229,11 @@ while [[ $# -gt 0 ]]; do
     --transport)       TRANSPORT="${2:?}"; shift 2 ;;
     --order)           ORDER="${2:?}"; shift 2 ;;
     --allow-domain)    ALLOW_DOMAINS+=("${2:?}"); shift 2 ;;
+    --mode)            RELAY_MODE="${2:?}"; shift 2 ;;
+    --youtube)         YOUTUBE="${2:?}"; shift 2 ;;
+    --obfs)            OBFS="${2:?}"; shift 2 ;;
+    --pin)             PIN="${2:?}"; shift 2 ;;
+    --ssh-from)        SSH_FROM+=("${2:?}"); shift 2 ;;
     --name)            NAME="${2:?}"; shift 2 ;;
     --public-ip)       PUBLIC_IP="${2:?}"; shift 2 ;;
     --registry-mirror) REGISTRY_MIRROR="${2:?}"; shift 2 ;;
@@ -237,7 +294,13 @@ load_state() {
   DONOR="${DONOR:-${S_DONOR:-}}"
   NODE_PORT="${NODE_PORT:-${S_NODE_PORT:-$DEF_NODE_PORT}}"
   TRANSPORT="${TRANSPORT:-${S_TRANSPORT:-$DEF_TRANSPORT}}"
-  ORDER="${ORDER:-${S_ORDER:-$DEF_ORDER}}"
+  RELAY_MODE="${RELAY_MODE:-${S_RELAY_MODE:-$DEF_RELAY_MODE}}"
+  local def_order="$DEF_ORDER"
+  [[ "$RELAY_MODE" == "full" ]] && def_order="$DEF_ORDER_FULL"
+  ORDER="${ORDER:-${S_ORDER:-$def_order}}"
+  YOUTUBE="${YOUTUBE:-${S_YOUTUBE:-$DEF_YOUTUBE}}"
+  OBFS="${OBFS:-${S_OBFS:-$DEF_OBFS}}"
+  PIN="${PIN:-${S_PIN:-$DEF_PIN}}"
   NAME="${NAME:-${S_NAME:-$DEF_NAME}}"
   PUBLIC_IP="${PUBLIC_IP:-${S_PUBLIC_IP:-}}"
   if ((${#PANEL_IPS[@]} == 0)) && [[ -n "${S_PANEL_IPS:-}" ]]; then
@@ -246,9 +309,13 @@ load_state() {
   if ((${#ALLOW_DOMAINS[@]} == 0)) && [[ -n "${S_ALLOW_DOMAINS:-}" ]]; then
     read -r -a ALLOW_DOMAINS <<<"$S_ALLOW_DOMAINS"
   fi
+  if ((${#SSH_FROM[@]} == 0)) && [[ -n "${S_SSH_FROM:-}" ]]; then
+    read -r -a SSH_FROM <<<"$S_SSH_FROM"
+  fi
+  [[ "${SSH_FROM[*]:-}" == "any" ]] && SSH_FROM=()
   if (( REGEN )); then
     [[ -f "$STATE_FILE" ]] && cp -a "$STATE_FILE" "$STATE_FILE.$(date +%Y%m%d-%H%M%S).bak"
-    unset RELAY_PRIVKEY RELAY_SID1 RELAY_SID2 RELAY_PATH RELAY_DECRYPTION
+    unset RELAY_PRIVKEY RELAY_SID1 RELAY_SID2 RELAY_PATH RELAY_DECRYPTION RELAY_PAD_KEY RELAY_PAD_HEADER
     warn "--regen: новые ключи — пользователям нужно будет обновить подписку"
   fi
 }
@@ -257,7 +324,7 @@ save_state() {
   umask 077
   {
     echo "# rw-relay — ключи и настройки. НЕ публикуйте. $(date -Is)"
-    for v in RELAY_PRIVKEY RELAY_SID1 RELAY_SID2 RELAY_PATH RELAY_DECRYPTION; do
+    for v in RELAY_PRIVKEY RELAY_SID1 RELAY_SID2 RELAY_PATH RELAY_DECRYPTION RELAY_PAD_KEY RELAY_PAD_HEADER; do
       printf '%s=%q\n' "$v" "${!v}"
     done
     printf 'S_SUB_URL=%q\n' "$SUB_URL"
@@ -269,6 +336,12 @@ save_state() {
     printf 'S_PUBLIC_IP=%q\n' "$PUBLIC_IP"
     printf 'S_PANEL_IPS=%q\n' "${PANEL_IPS[*]:-}"
     printf 'S_ALLOW_DOMAINS=%q\n' "${ALLOW_DOMAINS[*]:-}"
+    printf 'S_RELAY_MODE=%q\n' "$RELAY_MODE"
+    printf 'S_YOUTUBE=%q\n' "$YOUTUBE"
+    printf 'S_OBFS=%q\n' "$OBFS"
+    printf 'S_PIN=%q\n' "$PIN"
+    printf 'S_SSH_FROM=%q\n' "${SSH_FROM[*]:-}"
+    printf 'S_OBFS_OK=%q\n' "$OBFS_OK"
   } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -304,7 +377,18 @@ validate_params() {
   for t in "${PANEL_IPS[@]}"; do
     [[ "$t" =~ $IPV4_RE || "$t" == *:* ]] || die "--panel-ip: неверный IP '$t'"
   done
-  TAG="${NAME}-RELAY-WL"
+  for t in "${SSH_FROM[@]}"; do
+    [[ "$t" =~ $IPV4_RE || "$t" == *:* ]] || die "--ssh-from: неверный IP '$t'"
+  done
+  [[ "$RELAY_MODE" =~ ^(msg|full)$ ]] || die "--mode: msg или full"
+  [[ "$YOUTUBE" =~ ^(direct|auto)$ ]] || die "--youtube: direct или auto"
+  [[ "$OBFS" =~ ^(on|off)$ ]] || die "--obfs: on или off"
+  [[ "$PIN" =~ ^(on|off)$ ]] || die "--pin: on или off"
+  if [[ "$RELAY_MODE" == "full" ]]; then
+    TAG="${NAME}-RELAY-FULL"; PROFILE_NAME="${NAME}-RELAY-FULL"
+  else
+    TAG="${NAME}-RELAY-WL"; PROFILE_NAME="${NAME}-RELAY"
+  fi
 }
 
 # ---------- Docker и образ ноды ----------
@@ -394,7 +478,8 @@ gen_vless_decryption() {
   printf '%s' "$dec"
 }
 
-rand_path() { printf '/%s' "$(openssl rand -hex 8)"; }
+pick() { local a=("$@"); printf '%s' "${a[RANDOM % ${#a[@]}]}"; }
+rand_path() { printf '/api/%s/%s' "$(pick "${PATH_WORDS[@]}")" "$(openssl rand -hex 5)"; }
 
 gen_secrets() {
   fill() {
@@ -409,6 +494,8 @@ gen_secrets() {
   fill RELAY_SID2       openssl rand -hex 4
   fill RELAY_PATH       rand_path
   fill RELAY_DECRYPTION gen_vless_decryption
+  fill RELAY_PAD_KEY    pick "${PAD_KEYS[@]}"
+  fill RELAY_PAD_HEADER pick "${PAD_HEADERS[@]}"
 }
 
 # ---------- проверки ----------
@@ -417,7 +504,7 @@ check_donor() {
   info "Проверяю $DONOR (нужен TLS 1.3)…"
   local out
   out="$($XRAY_CMD tls ping "$DONOR" </dev/null 2>&1)" || true
-  if awk '/Pinging with SNI/ {f=1} f' <<<"$out" | grep -qE 'TLS Version:[[:space:]]+TLS 1\.3'; then
+  if grep -qE 'TLS Version:[[:space:]]+TLS 1\.3' <<<"$(awk '/Pinging with SNI/ {f=1} f' <<<"$out")"; then
     ok "$DONOR отвечает по TLS 1.3 — подходит для маскировки"
   else
     printf '%s\n' "$out" | tail -n 15 >&2
@@ -507,6 +594,81 @@ probe_geo() {
   fi
 }
 
+# ---------- возможности ядра ноды ----------
+OBFS_OK=0
+probe_obfs() {
+  OBFS_OK=0
+  [[ "$OBFS" == "on" && "$TRANSPORT" == "xhttp" ]] || return 0
+  # Новый Xray отвергает неизвестный метод набивки, старый молча игнорирует поле
+  local base='{"inbounds":[{"port":1,"listen":"127.0.0.1","protocol":"vless","settings":{"clients":[],"decryption":"none"},"streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/p","extra":{"xPaddingObfsMode":true,"xPaddingMethod":"%s"}}}}],"outbounds":[{"protocol":"freedom"}]}'
+  # shellcheck disable=SC2059
+  if printf "$base" tokenish | $XRAY_CMD run -test -c stdin: >/dev/null 2>&1 \
+     && ! printf "$base" rw-probe | $XRAY_CMD run -test -c stdin: >/dev/null 2>&1; then
+    OBFS_OK=1
+    ok "Маскировка XHTTP включена (ядро ноды её поддерживает)"
+  else
+    warn "Ядро в образе $NODE_IMAGE не знает маскировку XHTTP — собираю без неё."
+    warn "Обновите образ (docker pull $NODE_IMAGE) и запустите --update."
+  fi
+}
+
+FULL_GEO_DOMAINS=()
+FULL_GEO_IPS=()
+probe_full_geo() {
+  [[ "$RELAY_MODE" == "full" ]] || return 0
+  local s cfg
+  for s in "${FULL_GEO_DOMAIN_CANDIDATES[@]}"; do
+    cfg="{\"outbounds\":[{\"tag\":\"b\",\"protocol\":\"blackhole\"}],\"routing\":{\"rules\":[{\"domain\":[\"$s\"],\"outboundTag\":\"b\"}]}}"
+    printf '%s' "$cfg" | $XRAY_CMD run -test -c stdin: >/dev/null 2>&1 && FULL_GEO_DOMAINS+=("$s")
+  done
+  for s in "${FULL_GEO_IP_CANDIDATES[@]}"; do
+    cfg="{\"outbounds\":[{\"tag\":\"b\",\"protocol\":\"blackhole\"}],\"routing\":{\"rules\":[{\"ip\":[\"$s\"],\"outboundTag\":\"b\"}]}}"
+    printf '%s' "$cfg" | $XRAY_CMD run -test -c stdin: >/dev/null 2>&1 && FULL_GEO_IPS+=("$s")
+  done
+  return 0
+}
+
+# IPv4 домена через DoH (запрос не виден DNS хостера), в крайнем случае — системным резолвером
+resolve_a() {
+  local d="$1" ip="" u
+  for u in "https://1.1.1.1/dns-query?name=$d&type=A" "https://8.8.8.8/resolve?name=$d&type=A"; do
+    ip="$(curl -fsS --max-time 8 -H 'accept: application/dns-json' "$u" 2>/dev/null \
+          | jq -r '[.Answer[]? | select(.type == 1) | .data][0] // empty' 2>/dev/null)" || ip=""
+    [[ "$ip" =~ $IPV4_RE ]] && break
+    ip=""
+  done
+  [[ -n "$ip" ]] || ip="$(getent ahostsv4 "$d" 2>/dev/null | awk '{print $1; exit}')" || ip=""
+  [[ "$ip" =~ $IPV4_RE ]] && printf '%s' "$ip"
+  return 0
+}
+
+# Адреса зарубежных нод — сразу IP: нода не спрашивает DNS хостера про их домены.
+# SNI не меняется (Reality и TLS берут его из serverName).
+pin_exits() {
+  [[ "$PIN" == "on" ]] || return 0
+  local d ip map='{}' n=0
+  while read -r d; do
+    [[ -z "$d" || "$d" =~ $IPV4_RE || "$d" == *:* ]] && continue
+    ip="$(resolve_a "$d")"
+    if [[ -n "$ip" ]]; then
+      map="$(jq -c --arg d "$d" --arg ip "$ip" '. + {($d): $ip}' <<<"$map")"; n=$((n + 1))
+    else
+      warn "Не удалось узнать IP для $d — оставляю домен"
+    fi
+  done < <(jq -r '.[] | (.settings.vnext[0].address // .settings.servers[0].address // .settings.address // empty)' <<<"$EXITS" | sort -u)
+  (( n > 0 )) || return 0
+  EXITS="$(jq -c --argjson m "$map" '
+    map((.settings.vnext[0].address // .settings.servers[0].address // .settings.address) as $orig
+      | if ($m[$orig] // null) == null then . else
+          (if .settings.vnext then .settings.vnext[0].address = $m[$orig]
+           elif .settings.servers then .settings.servers[0].address = $m[$orig]
+           else .settings.address = $m[$orig] end)
+          | if .streamSettings.security == "tls" and ((.streamSettings.tlsSettings.serverName // "") == "")
+              then .streamSettings.tlsSettings.serverName = $orig else . end
+        end)' <<<"$EXITS")"
+  ok "Адреса зарубежных нод заданы как IP ($n): после смены IP ноды запустите --update"
+}
+
 # ---------- профиль ----------
 build_costs() {
   local i=0 t costs='[]'
@@ -541,10 +703,40 @@ render_profile() {
   sub_host="$(sub_host_of "$SUB_URL")"
   [[ -n "$sub_host" && ! "$sub_host" =~ ^[0-9.]+$ ]] && allow+=("full:$sub_host")
 
+  # Маскировка XHTTP. Блок extra панель сама передаёт клиентам, если в хосте поле
+  # «XHTTP extra params» пустое, — настройки ноды и телефона всегда совпадают.
+  local extra='null'
+  if [[ "$TRANSPORT" == "xhttp" && "$OBFS" == "on" && "$OBFS_OK" == 1 ]]; then
+    extra="$(jq -nc --arg k "$RELAY_PAD_KEY" --arg h "$RELAY_PAD_HEADER" '{
+      xPaddingObfsMode: true, xPaddingMethod: "tokenish", xPaddingPlacement: "queryInHeader",
+      xPaddingKey: $k, xPaddingHeader: $h, xPaddingBytes: "48-256",
+      headers: {
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        "Cache-Control": "no-cache", "Pragma": "no-cache"
+      }
+    }')"
+  fi
+
+  local yt=() ru=() ruip=() trk=("${TORRENT_TRACKERS[@]}")
+  if [[ "$RELAY_MODE" == "full" ]]; then
+    yt=("${YT_DOMAINS[@]}"); ru=("${RU_DOMAINS[@]}")
+    for d in "${FULL_GEO_DOMAINS[@]}"; do
+      case "$d" in
+        geosite:youtube) yt+=("$d") ;;
+        geosite:category-ru) ru+=("$d") ;;
+        geosite:category-public-tracker) trk+=("$d") ;;
+      esac
+    done
+    for d in "${FULL_GEO_IPS[@]}"; do ruip+=("$d"); done
+  fi
+
   jq -n \
-    --arg tag "$TAG" --arg donor "$DONOR" --arg transport "$TRANSPORT" \
+    --arg tag "$TAG" --arg donor "$DONOR" --arg transport "$TRANSPORT" --arg mode "$RELAY_MODE" \
+    --arg youtube "$YOUTUBE" \
     --arg pk "$RELAY_PRIVKEY" --arg sid1 "$RELAY_SID1" --arg sid2 "$RELAY_SID2" \
-    --arg path "$RELAY_PATH" --arg dec "$RELAY_DECRYPTION" \
+    --arg path "$RELAY_PATH" --arg dec "$RELAY_DECRYPTION" --argjson extra "$extra" \
+    --argjson flimit "$FALLBACK_LIMIT" --argjson dns "$NODE_DNS" \
     --argjson exits "$EXITS" --argjson costs "$COSTS" --arg fallback "$FALLBACK" \
     --argjson allow "$(json_array "${allow[@]}")" \
     --argjson ping "$(json_array "${PING_DOMAINS[@]}")" \
@@ -552,10 +744,16 @@ render_profile() {
     --argjson metaother "$(json_array "${META_OTHER_DOMAINS[@]}")" \
     --argjson ips "$(json_array "${TG_CIDRS[@]}" "${META_CIDRS[@]}" "${GEO_IPS[@]}")" \
     --argjson dnsips "$(json_array "${DNS_IPS[@]}")" \
+    --argjson yt "$(json_array "${yt[@]}")" \
+    --argjson ru "$(json_array "${ru[@]}")" \
+    --argjson ruip "$(json_array "${ruip[@]}")" \
+    --argjson trk "$(json_array "${trk[@]}")" \
     --arg ports "$MSG_PORTS" \
     '{
       log: { loglevel: "none" },
-      policy: { levels: { "0": { handshake: 8, connIdle: 1800, uplinkOnly: 2, downlinkOnly: 5 } } },
+      policy: { levels: { "0": { handshake: 8, connIdle: (if $mode == "full" then 600 else 1800 end),
+                                 uplinkOnly: 2, downlinkOnly: 5 } } },
+      dns: $dns,
       inbounds: [
         {
           tag: $tag, port: 443, listen: "0.0.0.0", protocol: "vless",
@@ -570,13 +768,17 @@ render_profile() {
             security: "reality",
             realitySettings: {
               show: false, target: ($donor + ":443"), xver: 0,
-              serverNames: [$donor], privateKey: $pk, shortIds: [$sid1, $sid2]
+              serverNames: [$donor], privateKey: $pk, shortIds: [$sid1, $sid2],
+              limitFallbackUpload: $flimit, limitFallbackDownload: $flimit
             }
-          } + (if $transport == "xhttp" then { xhttpSettings: { mode: "auto", path: $path } } else {} end))
+          } + (if $transport == "xhttp" then
+                 { xhttpSettings: ({ mode: "auto", path: $path }
+                                   + (if $extra != null then { extra: $extra } else {} end)) }
+               else {} end))
         }
       ],
       outbounds: ($exits + [
-        { tag: "DIRECT", protocol: "freedom" },
+        { tag: "DIRECT", protocol: "freedom", settings: { domainStrategy: "UseIPv4" } },
         { tag: "BLOCK", protocol: "blackhole" }
       ]),
       burstObservatory: {
@@ -596,21 +798,29 @@ render_profile() {
         ],
         rules: (
           [ { ip: ["geoip:private"], outboundTag: "BLOCK" },
-            { protocol: ["bittorrent"], outboundTag: "BLOCK" } ]
+            { ruleTag: "BLOCK_TORRENT", protocol: ["bittorrent"], outboundTag: "BLOCK" } ]
           + (if ($allow | length) > 0 then [ { ruleTag: "WL_ALLOW", domain: $allow, balancerTag: "auto" } ] else [] end)
-          + [ { ruleTag: "WL_PING", domain: $ping, balancerTag: "auto" },
-              { ruleTag: "WL_MESSENGERS", domain: $msg, balancerTag: "auto" },
-              { ruleTag: "WL_META_OTHER", domain: $metaother, outboundTag: "BLOCK" },
-              { ruleTag: "WL_MESSENGER_IPS", ip: $ips, balancerTag: "auto" },
-              { ruleTag: "WL_DNS", ip: $dnsips, port: "53,443,853", balancerTag: "auto" },
-              { ruleTag: "WL_PORTS", network: "tcp", port: $ports, balancerTag: "auto" },
-              { ruleTag: "WL_REST", network: "tcp,udp", outboundTag: "BLOCK" } ]
+          + (if $mode == "full" then
+              [ { ruleTag: "BLOCK_TRACKERS", domain: $trk, outboundTag: "BLOCK" } ]
+              + (if $youtube == "direct" then [ { ruleTag: "FULL_YOUTUBE", domain: $yt, outboundTag: "DIRECT" } ] else [] end)
+              + [ { ruleTag: "FULL_RU", domain: $ru, outboundTag: "DIRECT" } ]
+              + (if ($ruip | length) > 0 then [ { ruleTag: "FULL_RU_IP", ip: $ruip, outboundTag: "DIRECT" } ] else [] end)
+              + [ { ruleTag: "FULL_REST", network: "tcp,udp", balancerTag: "auto" } ]
+            else
+              [ { ruleTag: "WL_PING", domain: $ping, balancerTag: "auto" },
+                { ruleTag: "WL_MESSENGERS", domain: $msg, balancerTag: "auto" },
+                { ruleTag: "WL_META_OTHER", domain: $metaother, outboundTag: "BLOCK" },
+                { ruleTag: "WL_MESSENGER_IPS", ip: $ips, balancerTag: "auto" },
+                { ruleTag: "WL_DNS", ip: $dnsips, port: "53,443,853", balancerTag: "auto" },
+                { ruleTag: "WL_PORTS", network: "tcp", port: $ports, balancerTag: "auto" },
+                { ruleTag: "WL_REST", network: "tcp,udp", outboundTag: "BLOCK" } ]
+            end)
         )
       }
     }' > "$PROFILE_FILE.tmp" || die "Не удалось собрать профиль (это баг скрипта)"
   mv "$PROFILE_FILE.tmp" "$PROFILE_FILE"
   chmod 600 "$PROFILE_FILE"
-  ok "Профиль собран: $PROFILE_FILE (приоритет выходов: $ORDER; запасной: $FALLBACK)"
+  ok "Профиль собран: $PROFILE_FILE (режим: $RELAY_MODE; приоритет выходов: $ORDER; запасной: $FALLBACK)"
 }
 
 validate_profile() {
@@ -703,14 +913,56 @@ check_port_443() {
   fi
 }
 
+# Номера правил ufw, которые открывают SSH всем (наши прежние, OpenSSH, 22/tcp…), с конца
+ssh_open_rules() {
+  ufw status numbered 2>/dev/null | awk -v ports=" $1 " '
+    match($0, /^\[ *[0-9]+\] /) {
+      num = substr($0, 2, RLENGTH - 3); gsub(/ /, "", num)
+      n = split(substr($0, RLENGTH + 1), f, /  +/)
+      to = f[1]; sub(/ \(v6\)$/, "", to)
+      p = to; sub(/\/tcp$/, "", p)
+      if ((to == "OpenSSH" || index(ports, " " p " ")) && f[2] ~ /^(ALLOW|LIMIT)/ && f[3] ~ /^Anywhere/) print num
+    }' | sort -rn
+}
+
+# Номера наших правил с данной меткой, с конца
+tagged_rules() {
+  ufw status numbered 2>/dev/null | grep -F "# $1" | grep -vF "# $1 " \
+    | sed -n 's/^\[ *\([0-9]\{1,\}\)\].*/\1/p' | sort -rn
+}
+
+setup_ssh_access() {
+  local p ip n ports
+  ports="$(ssh_ports)"
+  if ((${#SSH_FROM[@]} == 0)); then
+    for p in $ports; do ufw allow "$p"/tcp comment "$UFW_TAG SSH" >/dev/null; done
+    for n in $(tagged_rules "$UFW_TAG SSH from"); do ufw --force delete "$n" >/dev/null; done
+    return 0
+  fi
+  local me="${SSH_CONNECTION:-}"; me="${me%% *}"
+  if [[ -n "$me" ]] && ! grep -qxF "$me" <<<"$(printf '%s\n' "${SSH_FROM[@]}")"; then
+    warn "Вы сейчас подключены с $me — его нет в --ssh-from (${SSH_FROM[*]})."
+    warn "Дальше заходить так: ssh -J root@${SSH_FROM[0]} root@$PUBLIC_IP  (текущая сессия не оборвётся)."
+    confirm "Закрыть SSH для всех, кроме ${SSH_FROM[*]}?" || { warn "SSH оставлен открытым для всех"; SSH_FROM=(); save_state; setup_ssh_access; return 0; }
+  fi
+  for ip in "${SSH_FROM[@]}"; do
+    for p in $ports; do
+      ufw allow from "$ip" to any port "$p" proto tcp comment "$UFW_TAG SSH from" >/dev/null
+    done
+  done
+  for n in $(ssh_open_rules "$ports"); do ufw --force delete "$n" >/dev/null; done
+  ok "SSH (порт $ports) открыт только для: ${SSH_FROM[*]}"
+}
+
 setup_firewall() {
   (( NO_FIREWALL )) && { warn "ufw не настраиваю (--no-firewall). Откройте только TCP 443, SSH и порт $NODE_PORT для IP панели."; return 0; }
   if ! command -v ufw >/dev/null 2>&1; then
     info "Устанавливаю ufw…"
     apt-get install -y -qq ufw >/dev/null || { warn "ufw не установился — настройте фаервол вручную"; return 0; }
   fi
-  local p ip
-  for p in $(ssh_ports); do ufw allow "$p"/tcp comment "$UFW_TAG SSH" >/dev/null; done
+  local ip
+  # Закрытые порты молча отбрасываются (без ответа «порт закрыт»)
+  ufw default deny incoming >/dev/null
   ufw allow 443/tcp comment "$UFW_TAG" >/dev/null
   if ((${#PANEL_IPS[@]})); then
     for ip in "${PANEL_IPS[@]}"; do
@@ -720,8 +972,9 @@ setup_firewall() {
     warn "IP панели не задан (--panel-ip) — порт $NODE_PORT открыт для всех. Лучше ограничить: перезапустите с --panel-ip"
     ufw allow "$NODE_PORT"/tcp comment "$UFW_TAG panel" >/dev/null
   fi
-  if ! ufw status 2>/dev/null | grep -q '^Status: active'; then
-    echo "Будут открыты только: SSH ($(ssh_ports)), 443/tcp и $NODE_PORT/tcp для панели. Остальное закроется."
+  setup_ssh_access
+  if ! grep -q '^Status: active' <<<"$(ufw status 2>/dev/null || true)"; then
+    echo "Будут открыты только: SSH ($(ssh_ports)${SSH_FROM[*]:+ с ${SSH_FROM[*]}}), 443/tcp и $NODE_PORT/tcp для панели. Остальное закроется."
     if confirm "Включить ufw?"; then
       ufw --force enable >/dev/null
     else
@@ -731,7 +984,10 @@ setup_firewall() {
   else
     ufw reload >/dev/null
   fi
-  ok "ufw: открыты SSH, 443/tcp, $NODE_PORT/tcp для панели ${PANEL_IPS[*]:-(всем)}"
+  ok "ufw: открыты 443/tcp, SSH${SSH_FROM[*]:+ (только ${SSH_FROM[*]})}, $NODE_PORT/tcp для панели ${PANEL_IPS[*]:-(всем)}"
+  local other
+  other="$(ufw status numbered 2>/dev/null | awk '/^\[/ && /ALLOW|LIMIT/ && !/# '"$UFW_TAG"'/ {sub(/^\[ *[0-9]+\] */, ""); print $1}' | sort -u | tr '\n' ' ')"
+  [[ -n "$other" ]] && warn "Открыто не этим скриптом: $other— если не нужно, закройте (ufw delete allow ПОРТ)."
   warn "Если у хостера есть свой сетевой фаервол (группы безопасности) — откройте в нём те же порты."
 }
 
@@ -780,44 +1036,89 @@ print_panel_steps() {
   cat <<EOF
 
 ================ ШАГИ В ПАНЕЛИ REMNAWAVE ================
-1) Конфиг-профили → Создать → «RU-RELAY» → вставьте содержимое файла:
+1) Конфиг-профили → Создать → «$PROFILE_NAME» → вставьте содержимое файла:
      cat $PROFILE_FILE
 2) Ноды → Создать:
      Адрес: $PUBLIC_IP   Порт: $NODE_PORT
-     Конфиг-профиль: RU-RELAY, инбаунд $TAG — включить
+     Конфиг-профиль: $PROFILE_NAME, инбаунд $TAG — включить
      Скопируйте SECRET_KEY из окна создания ноды.
 =========================================================
 
 EOF
 }
 
+host_lines() {
+  echo "   Адрес: $PUBLIC_IP   Порт: 443   SNI: $DONOR"
+  echo "   Fingerprint: $FINGERPRINT   Security layer: Default"
+  [[ "$TRANSPORT" == "xhttp" ]] && echo "   XHTTP extra params: пусто — панель сама передаст настройки из инбаунда"
+  return 0
+}
+
 print_hosts() {
-  local extra=""
-  [[ "$TRANSPORT" == "xhttp" ]] && extra="   XHTTP extra params: не нужны (путь и режим берутся из инбаунда)"
   {
     echo "================ ХОСТ ДЛЯ ПАНЕЛИ ================"
-    echo "Внутренние сквады → создать «Белые списки» → только инбаунд $TAG;"
-    echo "добавьте туда пользователей, которым нужен доступ при белых списках."
+    if [[ "$RELAY_MODE" == "full" ]]; then
+      echo "Внутренние сквады → «Белые списки» → добавьте инбаунд $TAG"
+      echo "(рядом с инбаундом ретранслятора мессенджеров)."
+      echo
+      echo "Хосты → создать:"
+      echo "   Название: WL full $NAME (кнопкой не показывается)"
+      echo "   Инбаунд: $TAG"
+      host_lines
+      echo "   Тег: WL_FULL     Скрытый (hidden): ВКЛ"
+      echo "   Шаблон Xray JSON: не нужен (хост встраивается в кнопку «📵 Белые списки»)"
+      echo "Кнопка «📵 Белые списки» (хост ретранслятора мессенджеров): шаблон WLX"
+      echo "(wlx-template.xray.json) — мессенджеры идут через первую ноду, остальное"
+      echo "зарубежное — через эту, российское — напрямую с телефона."
+    else
+      echo "Внутренние сквады → создать «Белые списки» → только инбаунд $TAG;"
+      echo "добавьте туда пользователей, которым нужен доступ при белых списках."
+      echo
+      echo "Хосты → создать:"
+      echo "   Название: 📵 Белые списки"
+      echo "   Инбаунд: $TAG"
+      host_lines
+      echo "   Шаблон Xray JSON: WLX, если есть нода --mode full, иначе WL"
+      echo "   Тег AUTO_* этому хосту НЕ ставьте — в обычный авторежим он не входит."
+    fi
     echo
-    echo "Хосты → создать:"
-    echo "   Название: 📵 Мессенджеры (белые списки)"
-    echo "   Инбаунд: $TAG"
-    echo "   Адрес: $PUBLIC_IP   Порт: 443   SNI: $DONOR"
-    echo "   Fingerprint: $FINGERPRINT   Security layer: Default"
-    [[ -n "$extra" ]] && echo "$extra"
-    echo "   Шаблон Xray JSON: WL (файл wl-template.xray.json из репозитория)"
-    echo "   Тег AUTO_* этому хосту НЕ ставьте — в обычный авторежим он не входит."
-    echo
-    echo "Torrent Blocker на зарубежных нодах: добавьте $PUBLIC_IP в ignoreLists.ip —"
-    echo "все пользователи ретранслятора выходят с этого IP, бан отрезал бы всех."
-    echo
+    echo "Служебного пользователя (relay-ru) в сквад «Белые списки» НЕ добавляйте."
     echo "Служебный пользователь: без лимита трафика и срока; если сервер скомпрометирован —"
     echo "сбросьте ему подписку в панели и запустите здесь: sudo bash $0 --update --sub НОВАЯ_ССЫЛКА"
-    echo "Изменили авторежим (новые хосты AUTO_*, --regen на зарубежной ноде) — запустите:"
-    echo "   sudo bash $0 --update   и замените содержимое профиля RU-RELAY в панели."
+    echo "Изменили авторежим (новые хосты AUTO_*, --regen или новый IP зарубежной ноды) — запустите:"
+    echo "   sudo bash $0 --update   и замените содержимое профиля $PROFILE_NAME в панели."
     echo "=================================================="
   } | tee "$HOSTS_FILE"
   chmod 600 "$HOSTS_FILE"
+}
+
+print_summary() {
+  local what obfs_txt="нет"
+  [[ "$TRANSPORT" == "xhttp" ]] || obfs_txt="не нужна (транспорт $TRANSPORT)"
+  if [[ "$RELAY_MODE" == "full" ]]; then
+    what="всё зарубежное; российское — напрямую с этой ноды"
+    [[ "$YOUTUBE" == "direct" ]] && what="$what; YouTube — напрямую с этой ноды (без рекламы)"
+    what="$what; торренты и трекеры — блокируются"
+  else
+    what="WhatsApp, Telegram, Signal, Threema, пуш-уведомления, DNS, проверка пинга, страница подписки${ALLOW_DOMAINS[*]:+, ${ALLOW_DOMAINS[*]}}"
+  fi
+  (( OBFS_OK )) && obfs_txt="да (набивка в $RELAY_PAD_HEADER/$RELAY_PAD_KEY)"
+  cat <<EOF
+
+Ретранслятор ($RELAY_MODE):
+  • Вход: VLESS REALITY ($TRANSPORT), $PUBLIC_IP:443, маскировка под $DONOR
+  • Маскировка XHTTP: $obfs_txt
+  • Чужим сканерам сайт-донор отдаётся с ограничением скорости (>512 КБ — 32 КБ/с)
+  • Пропускаются: $what
+  • Выход: авторежим из $(jq 'length' <<<"$EXITS") хостов, приоритет: $ORDER
+  • DNS ноды: DoH (Яндекс, Cloudflare)
+EOF
+  local prev="${S_OBFS_OK:-}"
+  [[ -z "$prev" && -n "${S_SUB_URL:-}" ]] && prev=0   # состояние от версии без маскировки
+  if [[ -n "$prev" && "$prev" != "$OBFS_OK" ]]; then
+    warn "Маскировка XHTTP изменилась: после замены профиля в панели пользователям этой ноды"
+    warn "нужно обновить подписку в приложении (ядро Xray 26.1.31+, т.е. Happ/INCY не старше февраля 2026). Вернуть как было: --obfs off --update"
+  fi
 }
 
 # ---------- откат ----------
@@ -862,31 +1163,27 @@ main() {
   gen_secrets
   [[ "$MODE" == "update" ]] || check_donor
   fetch_exits
+  pin_exits
   probe_geo
+  probe_full_geo
+  probe_obfs
   render_profile
   validate_profile
+  print_summary
   save_state
-
-  cat <<EOF
-
-Ретранслятор:
-  • Вход: VLESS REALITY ($TRANSPORT), $PUBLIC_IP:443, маскировка под $DONOR
-  • Пропускаются: WhatsApp, Telegram, Signal, Threema, пуш-уведомления, DNS, проверка пинга, страница подписки${ALLOW_DOMAINS[*]:+, ${ALLOW_DOMAINS[*]}}
-  • Выход: авторежим из $(jq 'length' <<<"$EXITS") хостов, приоритет: $ORDER
-EOF
 
   case "$MODE" in
     render)
       print_panel_steps; print_hosts; exit 0 ;;
     update)
       echo
-      ok "Профиль обновлён. В панели: Конфиг-профили → RU-RELAY → замените содержимое на:"
+      ok "Профиль обновлён. В панели: Конфиг-профили → $PROFILE_NAME → замените содержимое на:"
       echo "   cat $PROFILE_FILE"
       exit 0 ;;
   esac
 
   if [[ -z "$SECRET_KEY" ]] && [[ -f "$ENV_FILE" ]] && grep -q '^SECRET_KEY=..' "$ENV_FILE"; then
-    info "Нода уже установлена. Если профиль изменился — замените содержимое RU-RELAY в панели: cat $PROFILE_FILE"
+    info "Нода уже установлена. Если профиль изменился — замените содержимое $PROFILE_NAME в панели: cat $PROFILE_FILE"
   else
     print_panel_steps
   fi

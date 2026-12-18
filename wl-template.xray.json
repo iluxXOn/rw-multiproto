@@ -54,9 +54,15 @@
         ],
         "skipFallback": true
       },
-      "77.88.8.8",
+      "https://common.dot.dns.yandex.net/dns-query",
       "localhost"
-    ]
+    ],
+    "hosts": {
+      "common.dot.dns.yandex.net": [
+        "77.88.8.8",
+        "77.88.8.1"
+      ]
+    }
   },
   "inbounds": [
     {
@@ -105,6 +111,13 @@
     {
       "tag": "block",
       "protocol": "blackhole"
+    },
+    {
+      "tag": "direct-dns",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      }
     }
   ],
   "routing": {
@@ -112,11 +125,14 @@
     "domainMatcher": "hybrid",
     "rules": [
       {
-        "ip": [
-          "77.88.8.8"
+        "ruleTag": "DNS_YANDEX",
+        "inboundTag": [
+          "dns-module"
         ],
-        "port": "53",
-        "outboundTag": "direct"
+        "domain": [
+          "full:common.dot.dns.yandex.net"
+        ],
+        "outboundTag": "direct-dns"
       },
       {
         "inboundTag": [
