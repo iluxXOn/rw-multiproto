@@ -72,7 +72,8 @@ SKIP_SNI_CHECK=0
 DEF_NODE_PORT=2222
 DEF_TRANSPORT="xhttp"
 DEF_ORDER="xhttp hy2"
-DEF_ORDER_FULL="xhttp reality vision hy2"   # XHTTP первым, остальные — запасные
+ALL_TYPES="xhttp reality vision grpc hy2"
+DEF_ORDER_FULL="all"          # все хосты кнопки «Авто»; XHTTP первым, остальные — запасные
 DEF_NAME="RU"
 DEF_RELAY_MODE="msg"
 DEF_YOUTUBE="direct"
@@ -196,7 +197,7 @@ rw-relay.sh v$SCRIPT_VERSION — российская нода-ретрансл�
   --node-port N          порт ноды для панели (по умолчанию $DEF_NODE_PORT)
   --transport T          xhttp (по умолчанию) | vision — транспорт от телефона до этой ноды
   --order "LIST"         какие выходы и в каком порядке (msg: "$DEF_ORDER", full: "$DEF_ORDER_FULL";
-                         можно: xhttp reality vision grpc hy2)
+                         можно: xhttp reality vision grpc hy2; all — все хосты кнопки «Авто»)
   --allow-domain DOMAIN  пропускать ещё и этот домен (можно несколько раз)
   --mode msg|full        msg — только мессенджеры (по умолчанию); full — всё зарубежное
   --youtube direct|auto  (full) YouTube напрямую с этой ноды — без рекламы (по умолчанию),
@@ -369,6 +370,7 @@ validate_params() {
     || die "--node-port: неверный порт"
   [[ "$NAME" =~ ^[A-Za-z0-9_-]+$ ]] || die "--name: только латиница, цифры, _ и -"
   local t
+  [[ "$ORDER" == "all" ]] && ORDER="$ALL_TYPES"
   for t in $ORDER; do
     [[ "$t" =~ ^(xhttp|reality|vision|grpc|hy2)$ ]] || die "--order: неизвестный тип '$t' (xhttp reality vision grpc hy2)"
   done
@@ -671,8 +673,10 @@ pin_exits() {
 }
 
 # Доступны ли выходы с этого сервера (TCP; Hysteria2 — UDP, её так не проверить)
+DEAD_EXITS=()
 check_exits() {
   local t h p proto total=0 bad=0
+  DEAD_EXITS=()
   while read -r t h p proto; do
     [[ "$proto" == "hysteria" || -z "$h" || ! "$p" =~ ^[0-9]+$ ]] && continue
     total=$((total + 1))
@@ -680,6 +684,7 @@ check_exits() {
       ok "Выход $t ($h:$p) доступен"
     else
       warn "Выход $t ($h:$p) НЕдоступен с этого сервера"
+      DEAD_EXITS+=("$t")
       bad=$((bad + 1))
     fi
   done < <(jq -r '.[] | "\(.tag) \(.settings.vnext[0].address // .settings.servers[0].address // .settings.address // "") \(.settings.vnext[0].port // .settings.servers[0].port // .settings.port // "") \(.protocol)"' <<<"$EXITS")
@@ -703,9 +708,18 @@ build_costs() {
     i=$((i + 1))
   done
   COSTS="$costs"
-  FALLBACK=""
+  # Запасной выход (до первых проверок и если все упали) — первый по приоритету, кроме недоступных
+  local tags=() tag
+  for t in $ORDER; do tags+=("auto-$t"); done
   for t in $ORDER; do
-    if jq -e --arg tag "auto-$t" 'any(.[]; .tag == $tag)' >/dev/null <<<"$EXITS"; then FALLBACK="auto-$t"; break; fi
+    while read -r tag; do [[ -n "$tag" ]] && tags+=("$tag"); done \
+      < <(jq -r --arg re "^auto-${t}-[0-9]+\$" '[.[] | .tag | select(test($re))] | sort_by(split("-") | last | tonumber) | .[]' <<<"$EXITS")
+  done
+  FALLBACK=""
+  for tag in "${tags[@]}"; do
+    jq -e --arg tag "$tag" 'any(.[]; .tag == $tag)' >/dev/null <<<"$EXITS" || continue
+    grep -qxF "$tag" <<<"$(printf '%s\n' "${DEAD_EXITS[@]}")" && continue
+    FALLBACK="$tag"; break
   done
   [[ -n "$FALLBACK" ]] || FALLBACK="$(jq -r '.[0].tag' <<<"$EXITS")"
 }
