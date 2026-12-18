@@ -143,8 +143,9 @@ YT_DOMAINS=(
   domain:youtube-nocookie.com domain:youtubekids.com domain:youtube.googleapis.com
   full:youtubei.googleapis.com full:yt3.ggpht.com full:yt4.ggpht.com
 )
-# Российское — напрямую с этой ноды (телефон и так шлёт его мимо VPN; это на случай клиентов без шаблона)
-RU_DOMAINS=(domain:ru domain:su domain:xn--p1ai)
+# Российское — напрямую с этой ноды, с российского IP: так при белых списках открываются все
+# российские сайты (шаблон WLF шлёт сюда всё, включая DoH-запросы к Яндексу)
+RU_DOMAINS=(domain:ru domain:su domain:xn--p1ai full:common.dot.dns.yandex.net)
 TORRENT_TRACKERS=(
   domain:router.bittorrent.com domain:router.utorrent.com domain:dht.transmissionbt.com
   domain:dht.libtorrent.org domain:dht.aelitis.com domain:router.bitcomet.com
@@ -1065,8 +1066,8 @@ print_hosts() {
       echo "   Название: 🌍 Белые списки (всё)"
       echo "   Инбаунд: $TAG"
       host_lines
-      echo "   Шаблон Xray JSON: Default (default-template.xray.json): российские сайты"
-      echo "   телефон открывает напрямую, остальное идёт на эту ноду."
+      echo "   Шаблон Xray JSON: WLF (wlf-template.xray.json): всё идёт на эту ноду, российские"
+      echo "   сайты и YouTube она открывает со своего российского IP, остальное — через авторежим."
       echo "   Тег AUTO_* этому хосту НЕ ставьте — в обычный авторежим он не входит."
       echo "   Одна кнопка на две RU-ноды вместо отдельной — см. README (шаблон WLX)."
     else
@@ -1095,7 +1096,7 @@ print_summary() {
   local what obfs_txt="нет"
   [[ "$TRANSPORT" == "xhttp" ]] || obfs_txt="не нужна (транспорт $TRANSPORT)"
   if [[ "$RELAY_MODE" == "full" ]]; then
-    what="всё зарубежное; российское телефон открывает сам (шаблон Default)"
+    what="всё; российское — напрямую с этой ноды (с российского IP)"
     [[ "$YOUTUBE" == "direct" ]] && what="$what; YouTube — напрямую с этой ноды (без рекламы)"
     what="$what; торренты и трекеры — блокируются"
   else
