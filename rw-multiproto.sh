@@ -51,6 +51,7 @@ OVERRIDE_MARK="# rw-multiproto: generated file"
 XHTTP_PORT=8443
 ENABLE_GRPC=1
 GRPC_PORT=2083
+GRPC_SET=0                    # gRPC задан флагом — не спрашивать
 CDN_DOMAIN=""
 CDN_MODE="packet-up"          # packet-up (совместим с любым CDN) | stream-up (нужен gRPC в CDN)
 ENABLE_HY2=1
@@ -90,6 +91,7 @@ rw-multiproto.sh v$SCRIPT_VERSION — мультипротокольная но�
   --xhttp-port N         TCP-порт для VLESS+XHTTP+REALITY (по умолчанию $XHTTP_PORT)
   --grpc-port N          TCP-порт для VLESS+gRPC+REALITY (по умолчанию $GRPC_PORT)
   --no-grpc              не создавать хост gRPC
+                         (без этих флагов и без -y скрипт спросит, включать ли gRPC)
   --cdn-domain DOMAIN    включить хост XHTTP через CDN (домен, проксируемый CDN на эту ноду)
   --cdn-mode MODE        packet-up (по умолчанию) | stream-up
   --no-hy2               не создавать Hysteria2
@@ -114,8 +116,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --xhttp-port)     XHTTP_PORT="${2:?}"; shift 2 ;;
-    --grpc-port)      GRPC_PORT="${2:?}"; shift 2 ;;
-    --no-grpc)        ENABLE_GRPC=0; shift ;;
+    --grpc-port)      GRPC_PORT="${2:?}"; GRPC_SET=1; shift 2 ;;
+    --no-grpc)        ENABLE_GRPC=0; GRPC_SET=1; shift ;;
     --cdn-domain)     CDN_DOMAIN="${2:?}"; shift 2 ;;
     --cdn-mode)       CDN_MODE="${2:?}"; shift 2 ;;
     --no-hy2)         ENABLE_HY2=0; shift ;;
@@ -156,6 +158,17 @@ if [[ -n "$CDN_DOMAIN" ]]; then
   [[ "$CDN_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
     || die "--cdn-domain: неверный домен"
 fi
+
+# Включать ли gRPC: спрашиваем, если не задано флагами и нет -y (по умолчанию — да)
+ask_grpc() {
+  (( ASSUME_YES || GRPC_SET )) && return 0
+  local ans=""
+  read -r -p "Включить хост gRPC + REALITY (TCP $GRPC_PORT, запасной для клиентов без XHTTP)? [Y/n]: " ans || true
+  case "$ans" in
+    n|N|no|No|NO|н|Н|нет|Нет|НЕТ) ENABLE_GRPC=0; info "Хост gRPC настроен не будет" ;;
+    *) ENABLE_GRPC=1 ;;
+  esac
+}
 
 confirm() {
   (( ASSUME_YES )) && return 0
@@ -895,6 +908,7 @@ main() {
     container_running "$NGINX_CONTAINER" || warn "Контейнер $NGINX_CONTAINER не запущен"
   fi
   check_cert
+  ask_grpc
 
   cat <<EOF
 

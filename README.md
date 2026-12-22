@@ -49,7 +49,8 @@ scp rw-multiproto.sh root@NODE:/root/
 ssh root@NODE
 
 bash rw-multiproto.sh                          # 4 хоста: Vision, XHTTP-REALITY, gRPC-REALITY, Hysteria2
-bash rw-multiproto.sh --no-grpc                # без хоста gRPC
+                                               # (спросит, включать ли gRPC; Enter — да)
+bash rw-multiproto.sh --no-grpc                # без хоста gRPC, без вопроса
 bash rw-multiproto.sh --grpc-port 2087         # gRPC на другом порту (по умолчанию 2083)
 bash rw-multiproto.sh --cdn-domain cdn.example.com   # + XHTTP через CDN
 bash rw-multiproto.sh --hy2-obfs salamander    # Hysteria2 с обфускацией salamander
