@@ -14,18 +14,19 @@
 #    * собирает профиль Xray для панели и проверяет его `xray run -test`;
 #    * печатает настройки хостов для панели.
 #
-#  Хосты (до 4 на ноду):
+#  Хосты (до 5 на ноду):
 #    1. VLESS + REALITY + Vision        TCP 443   (основной, домашний интернет)
 #    2. VLESS + XHTTP + REALITY + Enc   TCP 8443  (мобильный, мало TLS-рукопожатий)
-#    3. Hysteria2 (+ salamander опц.)   UDP 443   (быстрый, если UDP не режут)
-#    4. VLESS + XHTTP через CDN + Enc   TCP 443   (опц., если IP ноды заблокирован)
+#    3. VLESS + gRPC + REALITY          TCP 2083  (запасной TCP, понимают почти все клиенты)
+#    4. Hysteria2 (+ salamander опц.)   UDP 443   (быстрый, если UDP не режут)
+#    5. VLESS + XHTTP через CDN + Enc   TCP 443   (опц., если IP ноды заблокирован)
 #
 #  Повторный запуск идемпотентен: ключи хранятся в /opt/remnanode/multiproto,
 #  новые генерируются только с --regen.
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 
 NODE_DIR="${NODE_DIR:-/opt/remnanode}"
 STATE_DIR="$NODE_DIR/multiproto"
@@ -48,6 +49,8 @@ OVERRIDE_MARK="# rw-multiproto: generated file"
 
 # ---------- параметры по умолчанию ----------
 XHTTP_PORT=8443
+ENABLE_GRPC=1
+GRPC_PORT=2083
 CDN_DOMAIN=""
 CDN_MODE="packet-up"          # packet-up (совместим с любым CDN) | stream-up (нужен gRPC в CDN)
 ENABLE_HY2=1
@@ -85,6 +88,8 @@ rw-multiproto.sh v$SCRIPT_VERSION — мультипротокольная но�
 Использование: sudo bash rw-multiproto.sh [опции]
 
   --xhttp-port N         TCP-порт для VLESS+XHTTP+REALITY (по умолчанию $XHTTP_PORT)
+  --grpc-port N          TCP-порт для VLESS+gRPC+REALITY (по умолчанию $GRPC_PORT)
+  --no-grpc              не создавать хост gRPC
   --cdn-domain DOMAIN    включить хост XHTTP через CDN (домен, проксируемый CDN на эту ноду)
   --cdn-mode MODE        packet-up (по умолчанию) | stream-up
   --no-hy2               не создавать Hysteria2
@@ -109,6 +114,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --xhttp-port)     XHTTP_PORT="${2:?}"; shift 2 ;;
+    --grpc-port)      GRPC_PORT="${2:?}"; shift 2 ;;
+    --no-grpc)        ENABLE_GRPC=0; shift ;;
     --cdn-domain)     CDN_DOMAIN="${2:?}"; shift 2 ;;
     --cdn-mode)       CDN_MODE="${2:?}"; shift 2 ;;
     --no-hy2)         ENABLE_HY2=0; shift ;;
@@ -132,6 +139,13 @@ done
 # ---------- проверки параметров ----------
 [[ "$XHTTP_PORT" =~ ^[0-9]+$ ]] && (( XHTTP_PORT > 0 && XHTTP_PORT < 65536 )) || die "--xhttp-port: неверный порт"
 (( XHTTP_PORT != 443 && XHTTP_PORT != 80 && XHTTP_PORT != 2222 )) || die "--xhttp-port не может быть 80/443/2222"
+if (( ENABLE_GRPC )); then
+  if ! [[ "$GRPC_PORT" =~ ^[0-9]+$ ]] || (( GRPC_PORT < 1 || GRPC_PORT > 65535 )); then
+    die "--grpc-port: неверный порт"
+  fi
+  (( GRPC_PORT != 443 && GRPC_PORT != 80 && GRPC_PORT != 2222 )) || die "--grpc-port не может быть 80/443/2222"
+  (( GRPC_PORT != XHTTP_PORT )) || die "--grpc-port совпадает с --xhttp-port"
+fi
 [[ "$CDN_MODE" == "packet-up" || "$CDN_MODE" == "stream-up" ]] || die "--cdn-mode: packet-up или stream-up"
 [[ "$HY2_OBFS" == "none" || "$HY2_OBFS" == "salamander" ]] || die "--hy2-obfs: none или salamander"
 for d in "${ALLOW_DOMAINS[@]}"; do
@@ -271,6 +285,7 @@ detect_egames() {
 
   TAG_VISION="${NODE_NAME}-VLESS-REALITY-VISION"
   TAG_XR="${NODE_NAME}-VLESS-XHTTP-REALITY"
+  TAG_GRPC="${NODE_NAME}-VLESS-GRPC-REALITY"
   TAG_HY2="${NODE_NAME}-HYSTERIA2"
   TAG_CDN="${NODE_NAME}-VLESS-XHTTP-CDN"
 
@@ -337,7 +352,7 @@ load_or_gen_secrets() {
 
   if (( REGEN )); then
     unset VISION_PRIVKEY VISION_SID1 VISION_SID2 XR_PRIVKEY XR_SID1 XR_DECRYPTION XR_PATH \
-          CDN_DECRYPTION CDN_PATH CDN_LOCAL_PORT HY2_OBFS_PASSWORD
+          GRPC_PRIVKEY GRPC_SID1 GRPC_SERVICE CDN_DECRYPTION CDN_PATH CDN_LOCAL_PORT HY2_OBFS_PASSWORD
   fi
 
   # Заполнить переменную, если пусто; ошибка генератора останавливает скрипт
@@ -355,6 +370,9 @@ load_or_gen_secrets() {
   fill XR_SID1           rand_hex 8
   fill XR_DECRYPTION     gen_vless_decryption
   fill XR_PATH           rand_path
+  fill GRPC_PRIVKEY      gen_x25519_private
+  fill GRPC_SID1         rand_hex 8
+  fill GRPC_SERVICE      rand_hex 8
   fill CDN_DECRYPTION    gen_vless_decryption
   fill CDN_PATH          rand_path
   fill CDN_LOCAL_PORT    rand_port
@@ -364,7 +382,7 @@ load_or_gen_secrets() {
   {
     echo "# rw-multiproto secrets — НЕ публикуйте. Сгенерировано $(date -Is)"
     for v in VISION_PRIVKEY VISION_SID1 VISION_SID2 XR_PRIVKEY XR_SID1 XR_DECRYPTION XR_PATH \
-             CDN_DECRYPTION CDN_PATH CDN_LOCAL_PORT HY2_OBFS_PASSWORD; do
+             GRPC_PRIVKEY GRPC_SID1 GRPC_SERVICE CDN_DECRYPTION CDN_PATH CDN_LOCAL_PORT HY2_OBFS_PASSWORD; do
       printf '%s=%q\n' "$v" "${!v}"
     done
   } > "$SECRETS_FILE"
@@ -424,6 +442,35 @@ EOF
 }
 EOF
 )")
+
+  # gRPC без flow и без VLESS Encryption: такой хост понимают и клиенты на sing-box/Mihomo.
+  # Remnawave выдаёт пользователям пустой flow, если в settings инбаунда нет поля flow.
+  if (( ENABLE_GRPC )); then
+    inbounds+=("$(cat <<EOF
+{
+  "tag": "$TAG_GRPC",
+  "port": $GRPC_PORT,
+  "listen": "0.0.0.0",
+  "protocol": "vless",
+  "settings": { "clients": [], "decryption": "none" },
+  "sniffing": $sniff,
+  "streamSettings": {
+    "network": "grpc",
+    "security": "reality",
+    "grpcSettings": { "serviceName": "$GRPC_SERVICE" },
+    "realitySettings": {
+      "show": false,
+      "target": "/dev/shm/nginx.sock",
+      "xver": 1,
+      "serverNames": ["$SELFSTEAL_DOMAIN"],
+      "privateKey": "$GRPC_PRIVKEY",
+      "shortIds": ["$GRPC_SID1"]
+    }
+  }
+}
+EOF
+)")
+  fi
 
   if (( ENABLE_HY2 )); then
     local udp_mask=""
@@ -679,16 +726,17 @@ $loc
 }
 
 setup_firewall() {
-  if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q '^Status: active'; then
-    warn "ufw не активен. Откройте у хостера: TCP 443, TCP $XHTTP_PORT$( (( ENABLE_HY2 )) && echo ', UDP 443')$( (( ENABLE_PORT80 )) && echo ', TCP 80'). Порт 2222 — только для IP панели."
+  if ! command -v ufw >/dev/null 2>&1 || ! grep -q '^Status: active' <<<"$(ufw status 2>/dev/null)"; then
+    warn "ufw не активен. Откройте у хостера: TCP 443, TCP $XHTTP_PORT$( (( ENABLE_GRPC )) && echo ", TCP $GRPC_PORT")$( (( ENABLE_HY2 )) && echo ', UDP 443')$( (( ENABLE_PORT80 )) && echo ', TCP 80'). Порт 2222 — только для IP панели."
     return 0
   fi
   ufw allow 443/tcp comment 'HTTPS' >/dev/null
   ufw allow "$XHTTP_PORT"/tcp comment 'rw-multiproto XHTTP' >/dev/null
+  (( ENABLE_GRPC ))   && ufw allow "$GRPC_PORT"/tcp comment 'rw-multiproto gRPC' >/dev/null
   (( ENABLE_HY2 ))    && ufw allow 443/udp comment 'rw-multiproto HTTP/3' >/dev/null
   (( ENABLE_PORT80 )) && ufw allow 80/tcp comment 'rw-multiproto HTTP' >/dev/null
   ufw reload >/dev/null
-  ok "ufw: открыты 443/tcp, $XHTTP_PORT/tcp$( (( ENABLE_HY2 )) && echo ', 443/udp')$( (( ENABLE_PORT80 )) && echo ', 80/tcp')"
+  ok "ufw: открыты 443/tcp, $XHTTP_PORT/tcp$( (( ENABLE_GRPC )) && echo ", $GRPC_PORT/tcp")$( (( ENABLE_HY2 )) && echo ', 443/udp')$( (( ENABLE_PORT80 )) && echo ', 80/tcp')"
 }
 
 setup_sysctl() {
@@ -732,8 +780,9 @@ apply_compose() {
 }
 
 check_ports() {
-  local p l
-  for p in "$XHTTP_PORT"; do
+  local p l ports=("$XHTTP_PORT")
+  (( ENABLE_GRPC )) && ports+=("$GRPC_PORT")
+  for p in "${ports[@]}"; do
     l="$(ss -Hltnp "sport = :$p" 2>/dev/null || true)"
     if [[ -n "$l" ]] && ! grep -qE '"(xray|rw-core)"' <<<"$l"; then
       die "TCP $p занят другим процессом: $l"
@@ -756,21 +805,29 @@ print_hosts() {
     echo
     echo "1) [$TAG_VISION]  — основной, домашний интернет"
     echo "   Адрес: $SELFSTEAL_DOMAIN   Порт: 443   SNI: $SELFSTEAL_DOMAIN"
-    echo "   Fingerprint: $FINGERPRINT   Security layer: Default"
+    echo "   Fingerprint: $FINGERPRINT   Security layer: Default   Тег для авторежима: AUTO_VISION"
     echo
     echo "2) [$TAG_XR]  — мобильный интернет / при фризах Vision"
     echo "   Адрес: $SELFSTEAL_DOMAIN   Порт: $XHTTP_PORT   SNI: $SELFSTEAL_DOMAIN"
-    echo "   Fingerprint: $FINGERPRINT   Security layer: Default"
+    echo "   Fingerprint: $FINGERPRINT   Security layer: Default   Тег для авторежима: AUTO_XHTTP"
     echo "   XHTTP extra params: $xmux"
+    if (( ENABLE_GRPC )); then
+      echo
+      echo "3) [$TAG_GRPC]  — запасной TCP; работает и в клиентах на sing-box/Mihomo"
+      echo "   Адрес: $SELFSTEAL_DOMAIN   Порт: $GRPC_PORT   SNI: $SELFSTEAL_DOMAIN"
+      echo "   Fingerprint: $FINGERPRINT   Security layer: Default   Тег для авторежима: AUTO_GRPC"
+      echo "   Поле Path оставьте пустым: serviceName панель возьмёт из инбаунда."
+      echo "   Xray пометил gRPC устаревшим: перед обновлением ноды см. README, раздел «Ограничения»."
+    fi
     if (( ENABLE_HY2 )); then
       echo
-      echo "3) [$TAG_HY2]  — быстрый UDP, если провайдер его не режет"
-      echo "   Адрес: $SELFSTEAL_DOMAIN   Порт: 443   SNI: $SELFSTEAL_DOMAIN   ALPN: h3"
+      echo "4) [$TAG_HY2]  — быстрый UDP, если провайдер его не режет"
+      echo "   Адрес: $SELFSTEAL_DOMAIN   Порт: 443   SNI: $SELFSTEAL_DOMAIN   ALPN: h3   Тег для авторежима: AUTO_HY2"
       [[ "$HY2_OBFS" == "salamander" ]] && echo "   Salamander передаётся клиентам автоматически (finalmask инбаунда)."
     fi
     if [[ -n "$CDN_DOMAIN" ]]; then
       echo
-      echo "4) [$TAG_CDN]  — запасной, через CDN (переживает блокировку IP ноды)"
+      echo "5) [$TAG_CDN]  — запасной, через CDN (переживает блокировку IP ноды)"
       echo "   Адрес: $CDN_DOMAIN   Порт: 443   SNI: $CDN_DOMAIN   Host: $CDN_DOMAIN"
       echo "   Security layer: TLS   ALPN: h2   Fingerprint: $FINGERPRINT"
       echo "   XHTTP extra params: $xmux"
@@ -844,6 +901,7 @@ main() {
 Будет настроено на ноде $SELFSTEAL_DOMAIN:
   • VLESS REALITY Vision        TCP 443
   • VLESS XHTTP REALITY + Enc   TCP $XHTTP_PORT
+$( (( ENABLE_GRPC )) && echo "  • VLESS gRPC REALITY          TCP $GRPC_PORT" )
 $( (( ENABLE_HY2 )) && echo "  • Hysteria2 (obfs: $HY2_OBFS)     UDP 443" )
 $( [[ -n "$CDN_DOMAIN" ]] && echo "  • VLESS XHTTP CDN + Enc       через $CDN_DOMAIN ($CDN_MODE)" )
   • Блок РФ-направлений на ноде: $( (( BLOCK_RU )) && echo да || echo нет )
